@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# tellcode — optional voice layer for Dobi (Claude Code) responses.
+# Usage: tellcode <on|off|status|say|test> [args]
+#   on              enable voice
+#   off             disable voice
+#   status [--quiet] show on/off (and engine/voice)
+#   say "<text>"    speak text IF enabled (else silent no-op, exit 0)
+#   test            speak a sample line
+#   listen [--file W] record mic + transcribe (whisper), or transcribe wav W
+set -uo pipefail
+
+STATE_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/tellcode"
+STATE_FILE="$STATE_DIR/enabled"
+VOICE="${TELLCODE_VOICE:-ko-KR-SunHiNeural}"
+RATE="${TELLCODE_RATE:-+0%}"
+
+is_enabled() { [ -f "$STATE_FILE" ]; }
+
+cmd_on()  { mkdir -p "$STATE_DIR" && : > "$STATE_FILE" && echo "tellcode: voice ON"; }
+cmd_off() { rm -f "$STATE_FILE"; echo "tellcode: voice OFF"; }
+
+cmd_status() {
+  local quiet=0; [ "${1:-}" = "--quiet" ] && quiet=1
+  if is_enabled; then
+    [ "$quiet" -eq 1 ] && { echo "on"; return; }
+    echo "tellcode: ON  (engine=edge-tts voice=$VOICE rate=$RATE)"
+  else
+    [ "$quiet" -eq 1 ] && { echo "off"; return; }
+    echo "tellcode: OFF"
+  fi
+}
+
+# Speak <text> only if enabled. Off -> silent no-op (exit 0).
+# Audio failures are non-fatal (never block the conversation).
+cmd_say() {
+  local text="${1:-}"
+  if [ -z "$text" ]; then echo "tellcode: say needs text" >&2; usage >&2; exit 2; fi
+  is_enabled || exit 0          # OFF -> silent no-op
+  if [ "${TELLCODE_DRY_RUN:-0}" = "1" ]; then
+    echo "[tellcode] (dry-run) $text"; return 0
+  fi
+  speak "$text" || echo "tellcode: voice failed (text shown above is unaffected)" >&2
+  return 0
+}
+
+# Speak a fixed sample (ignores toggle so the user can verify audio anytime).
+cmd_test() {
+  local sample="안녕하세요. 텔코드 음성 테스트입니다."
+  if [ "${TELLCODE_DRY_RUN:-0}" = "1" ]; then echo "[tellcode] (dry-run) $sample"; return 0; fi
+  speak "$sample" && echo "tellcode: test ok" || { echo "tellcode: test failed" >&2; exit 1; }
+}
+
+# Real synth+playback. Returns non-zero on failure (caller tolerates it).
+speak() {
+  local text="$1" tmp rc
+  command -v edge-tts >/dev/null 2>&1 || { echo "tellcode: edge-tts not found" >&2; return 1; }
+  command -v ffplay   >/dev/null 2>&1 || { echo "tellcode: ffplay not found" >&2;   return 1; }
+  tmp="$(mktemp "${TMPDIR:-/tmp}/tellcode.XXXXXX.mp3")" || return 1
+  # Clean up if interrupted during the blocking playback. ${tmp:-} guards set -u;
+  # INT/TERM only (a RETURN trap would be global and fire on outer returns too).
+  trap 'rm -f "${tmp:-}"' INT TERM
+  # Use --text=... (=, not space) so a gist starting with '-' isn't parsed as an edge-tts flag.
+  if ! edge-tts --voice "$VOICE" --rate "$RATE" --text="$text" --write-media "$tmp" >/dev/null 2>&1; then
+    rm -f "$tmp"; trap - INT TERM; return 1
+  fi
+  ffplay -nodisp -autoexit -loglevel quiet "$tmp" >/dev/null 2>&1
+  rc=$?
+  rm -f "$tmp"; trap - INT TERM
+  return $rc
+}
+
+# Voice input: record+transcribe (or --file). Delegates to the python helper.
+cmd_listen() {
+  local here helper
+  here="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"   # readlink -f: symlink/PATH-safe
+  helper="$here/lib/tellcode_listen.py"
+  [ -f "$helper" ] || { echo "tellcode: helper not found: $helper" >&2; exit 1; }
+  python3 "$helper" "$@"
+}
+
+# Print the header comment block (lines 2-9) as help. Stop before 'set -uo pipefail'.
+usage() { sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; }
+
+main() {
+  local sub="${1:-}"; shift || true
+  case "$sub" in
+    on)     cmd_on ;;
+    off)    cmd_off ;;
+    status) cmd_status "${1:-}" ;;
+    say)    cmd_say "${1:-}" ;;
+    test)   cmd_test ;;
+    listen) cmd_listen "$@" ;;
+    -h|--help|"") usage; exit 0 ;;
+    *) echo "tellcode: unknown command '$sub'" >&2; usage >&2; exit 2 ;;
+  esac
+}
+main "$@"
